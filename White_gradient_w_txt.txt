@@ -1,0 +1,771 @@
+local NAME = "White_gradient_w_txt"
+
+local RULES = {
+	{ name = "Textures", replace_ids = { "7658055825" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/arenatxt/main/sharpened_symbol_transparent.png" },
+	{ name = "MahiruSkyBk", replace_ids = { "2108482005", "14147881792", "135908632589654", "84214501374682", "10196550937", "12261809766" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/kp/main/SkyboxBack.png" },
+	{ name = "MahiruSkyDn", replace_ids = { "2108545280", "10196550667", "14147882149", "103020541883227", "89972436184102", "12261813110" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/kp/main/SkyboxDown.png" },
+	{ name = "MahiruSkyFt", replace_ids = { "14147882761", "12261809766", "135908632589654", "84214501374682", "10196550367", "2108482231" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/kp/main/SkyboxFront.png" },
+	{ name = "MahiruSkyLf", replace_ids = { "14147883091", "135908632589654", "84214501374682", "2108482395", "12261809766", "10196550128" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/kp/main/SkyboxLeft.png" },
+	{ name = "MahiruSkyRt", replace_ids = { "14147882405", "135908632589654", "84214501374682", "2108482542", "12261809766", "10196549902" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/kp/main/SkyboxRight.png" },
+	{ name = "MahiruSkyUp", replace_ids = { "14147881297", "72960281658487", "92138082970751", "2108482676", "10196567794", "12261813678" }, mode = "cdn", enabled = true, cdn_url = "https://raw.githubusercontent.com/jeromekumah18-prog/kp/main/SkyboxUp.png" },
+}
+
+local URL_BASE = ""
+local PACKED = [==[
+
+]==]
+for line in PACKED:gmatch("[^\n]+") do
+	local op, ids, extra = line:match("^(%a)|([^|]*)|?(.*)$")
+	if op then
+		local list = {}
+		for id in ids:gmatch("[^,]+") do list[#list + 1] = id end
+		local rule = { name = list[1], replace_ids = list }
+		if op == "c" then
+			rule.mode = "cdn"
+			rule.cdn_url = (extra:sub(1, 4) == "http") and extra or (URL_BASE .. extra)
+		elseif op == "r" then
+			rule.mode = "id"
+		elseif op == "i" then
+			rule.mode = "id"
+			rule.with_id = extra
+		elseif op == "l" then
+			rule.mode = "local"
+			rule.local_path = extra
+		end
+		RULES[#RULES + 1] = rule
+	end
+end
+
+local PREFETCH_MAX = 150
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local KeyframeSequenceProvider = game:GetService("KeyframeSequenceProvider")
+
+local genv = (getgenv and getgenv()) or _G
+local INST = INST or "x"
+local STOP_KEY = "UMM_STOP_" .. INST .. "_" .. NAME
+local GEN_KEY, LOG_KEY, MAP_KEY = "UMM_GEN_" .. INST, "UMM_LOG_" .. INST, "UMM_MAP_" .. INST
+local MYGEN = genv[GEN_KEY] or 0
+if type(genv[LOG_KEY]) ~= "table" then genv[LOG_KEY] = {} end
+if typeof(genv[STOP_KEY]) == "function" then pcall(genv[STOP_KEY]) end
+
+local function warnf(...) warn("[" .. NAME .. "]", ...) end
+
+local FS_OK = writefile and readfile and isfile and getcustomasset and true or false
+if not FS_OK then
+	warnf("Your executor is missing writefile/readfile/isfile/getcustomasset - custom files can't load.")
+end
+
+local ROOT = "UMM_Files"
+local LOCAL_DIR = ROOT .. "/Local"
+local LAZY_DIR = "LazyObjs"
+local CACHE_DIR = ROOT .. "/Cache_v3"
+if FS_OK then
+	for _, d in ipairs({ ROOT, LOCAL_DIR, CACHE_DIR, LAZY_DIR }) do
+		if not (isfolder and isfolder(d)) and makefolder then pcall(makefolder, d) end
+	end
+end
+
+local function httpGet(url)
+	local ok, res = pcall(function() return game:HttpGet(url, true) end)
+	if ok and type(res) == "string" and #res > 0 then return res end
+	local req = (syn and syn.request) or (http and http.request) or http_request or request
+	if req then
+		local ok2, r = pcall(req, { Url = url, Method = "GET" })
+		if ok2 and r and (r.Success or r.StatusCode == 200) and r.Body and #r.Body > 0 then return r.Body end
+	end
+	return nil
+end
+
+local EXT_KIND = {
+	obj = { "mesh", "mesh" }, mesh = { "mesh", "mesh" },
+	png = { "image", "png" }, jpg = { "image", "jpg" }, jpeg = { "image", "jpg" },
+	ogg = { "audio", "ogg" }, mp3 = { "audio", "mp3" }, wav = { "audio", "wav" },
+	rbxm = { "anim", "rbxm" }, rbxmx = { "anim", "rbxm" },
+}
+
+local function extOf(path)
+	local clean = path:gsub("%?.*$", ""):gsub("#.*$", "")
+	return (clean:match("%.([%w]+)$") or ""):lower()
+end
+
+local function safe(s) return (s:gsub("[^%w_%-]", "_")) end
+
+local FLIP_V = true
+local FLIP_WINDING = false
+
+local function objToMesh(text)
+	if text:sub(1, 8) == "version " then return text, nil end
+
+	local vs, vts, vns = {}, {}, {}
+	local out, faces = {}, 0
+	local n = 0
+
+	local function idx(s, count)
+		local i = tonumber(s)
+		if not i then return nil end
+		if i < 0 then i = count + i + 1 end
+		return i
+	end
+
+	local function push(p, nrm, uv)
+		n = n + 1
+		out[n] = string.format("[%.5f,%.5f,%.5f][%.5f,%.5f,%.5f][%.5f,%.5f,0]",
+			p[1] * 2, p[2] * 2, p[3] * 2, nrm[1], nrm[2], nrm[3], uv[1], uv[2])
+	end
+
+	for line in text:gmatch("[^\r\n]+") do
+		local tok, rest = line:match("^%s*(%S+)%s*(.*)$")
+		if tok == "v" then
+			local x, y, z = rest:match("^(%S+)%s+(%S+)%s+(%S+)")
+			vs[#vs + 1] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 }
+		elseif tok == "vt" then
+			local u, v = rest:match("^(%S+)%s+(%S+)")
+			u, v = tonumber(u) or 0, tonumber(v) or 0
+			if FLIP_V then v = 1 - v end
+			vts[#vts + 1] = { u, v }
+		elseif tok == "vn" then
+			local x, y, z = rest:match("^(%S+)%s+(%S+)%s+(%S+)")
+			vns[#vns + 1] = { tonumber(x) or 0, tonumber(y) or 1, tonumber(z) or 0 }
+		elseif tok == "f" then
+			local corners = {}
+			for part in rest:gmatch("%S+") do
+				local a, b, c = part:match("^([^/]*)/?([^/]*)/?([^/]*)$")
+				local vi = idx(a, #vs)
+				if vi and vs[vi] then
+					corners[#corners + 1] = {
+						p = vs[vi],
+						uv = vts[idx(b, #vts) or 0] or { 0, 0 },
+						nrm = vns[idx(c, #vns) or 0],
+					}
+				end
+			end
+
+			for k = 2, #corners - 1 do
+				local c1, c2, c3 = corners[1], corners[k], corners[k + 1]
+				if FLIP_WINDING then c2, c3 = c3, c2 end
+				local flat
+				if not (c1.nrm and c2.nrm and c3.nrm) then
+					local ax, ay, az = c2.p[1] - c1.p[1], c2.p[2] - c1.p[2], c2.p[3] - c1.p[3]
+					local bx, by, bz = c3.p[1] - c1.p[1], c3.p[2] - c1.p[2], c3.p[3] - c1.p[3]
+					local nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+					local len = math.sqrt(nx * nx + ny * ny + nz * nz)
+					if len < 1e-12 then flat = { 0, 1, 0 } else flat = { nx / len, ny / len, nz / len } end
+				end
+				push(c1.p, c1.nrm or flat, c1.uv)
+				push(c2.p, c2.nrm or flat, c2.uv)
+				push(c3.p, c3.nrm or flat, c3.uv)
+				faces = faces + 1
+			end
+		end
+	end
+
+	if faces == 0 then return nil, "no faces found in OBJ" end
+	return "version 1.00\n" .. faces .. "\n" .. table.concat(out), faces
+end
+
+local AnimationClipProvider
+pcall(function() AnimationClipProvider = game:GetService("AnimationClipProvider") end)
+local TweenService = game:GetService("TweenService")
+
+local function findKeyframeSequence(objs)
+	for _, o in ipairs(objs) do
+		if o:IsA("KeyframeSequence") then return o end
+		for _, d in ipairs(o:GetDescendants()) do
+			if d:IsA("KeyframeSequence") then return d end
+		end
+	end
+end
+
+local EASE_STYLE = {
+	Linear = Enum.EasingStyle.Linear, Elastic = Enum.EasingStyle.Elastic,
+	Cubic = Enum.EasingStyle.Cubic, CubicV2 = Enum.EasingStyle.Cubic, Bounce = Enum.EasingStyle.Bounce,
+}
+local EASE_DIR = {
+	In = Enum.EasingDirection.In, Out = Enum.EasingDirection.Out,
+	InOut = Enum.EasingDirection.InOut, OutIn = Enum.EasingDirection.InOut,
+}
+
+local function buildPoseData(ks)
+	local frames = ks:GetKeyframes()
+	table.sort(frames, function(a, b) return a.Time < b.Time end)
+	local tracks, length = {}, 0
+	for _, kf in ipairs(frames) do
+		length = math.max(length, kf.Time)
+		for _, pose in ipairs(kf:GetDescendants()) do
+			if pose:IsA("Pose") and pose.Weight > 0 then
+				local list = tracks[pose.Name]
+				if not list then list = {} tracks[pose.Name] = list end
+				table.insert(list, {
+					t = kf.Time, cf = pose.CFrame,
+					style = pose.EasingStyle.Name, dir = pose.EasingDirection.Name,
+				})
+			end
+		end
+	end
+	return { tracks = tracks, length = length, loop = ks.Loop }
+end
+
+local function sample(list, time)
+	local n = #list
+	if time <= list[1].t then return list[1].cf end
+	if time >= list[n].t then return list[n].cf end
+	for i = 1, n - 1 do
+		local a, b = list[i], list[i + 1]
+		if time >= a.t and time < b.t then
+			if a.style == "Constant" then return a.cf end
+			local alpha = (time - a.t) / (b.t - a.t)
+			alpha = TweenService:GetValue(alpha, EASE_STYLE[a.style] or Enum.EasingStyle.Linear,
+				EASE_DIR[a.dir] or Enum.EasingDirection.In)
+			return a.cf:Lerp(b.cf, alpha)
+		end
+	end
+	return list[n].cf
+end
+
+local function motorsFor(animator)
+	local model = animator:FindFirstAncestorOfClass("Model") or animator.Parent
+	local map = {}
+	if model then
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("Motor6D") and d.Part1 then map[d.Part1.Name] = d end
+		end
+	end
+	return map
+end
+
+local activeManual = setmetatable({}, { __mode = "k" })
+local ourTracks = setmetatable({}, { __mode = "k" })
+
+local function stopManual(animator)
+	local s = activeManual[animator]
+	if s then activeManual[animator] = nil s() end
+end
+
+local function playManual(animator, data)
+	stopManual(animator)
+	local motors = motorsFor(animator)
+	local start = os.clock()
+	local conn = RunService.RenderStepped:Connect(function()
+		local t = os.clock() - start
+		if data.length > 0 then
+			if data.loop then t = t % data.length elseif t > data.length then t = data.length end
+		end
+		for name, list in pairs(data.tracks) do
+			local m = motors[name]
+			if m and m.Parent then m.Transform = sample(list, t) end
+		end
+	end)
+	local function stopFn()
+		conn:Disconnect()
+		for name in pairs(data.tracks) do
+			local m = motors[name]
+			if m then pcall(function() m.Transform = CFrame.new() end) end
+		end
+	end
+	activeManual[animator] = stopFn
+	return function()
+		if activeManual[animator] == stopFn then stopManual(animator) end
+	end
+end
+
+local function tryRegistered(animator, asset, rule)
+	if not asset.regId or asset.regOK == false then return nil end
+	local a = Instance.new("Animation")
+	a.AnimationId = asset.regId
+	local ok, tr = pcall(function() return animator:LoadAnimation(a) end)
+	if not ok or not tr then asset.regOK = false return nil end
+	ourTracks[tr] = true
+	if asset.regOK == nil then
+		local t0 = os.clock()
+		while tr.Length == 0 and os.clock() - t0 < 0.6 do task.wait() end
+		asset.regOK = tr.Length > 0
+		print(string.format("[%s] animation '%s': %s", NAME, asset.label or "?",
+			asset.regOK and "registered track works" or "registration rejected - using built-in player"))
+		if not asset.regOK then pcall(function() tr:Stop(0) end) return nil end
+	end
+	return tr
+end
+
+local sourceCache = {}
+local unknownCount = 0
+local builtCount = 0
+
+local function looksLikeObj(data)
+	local head = data:sub(1, 4096)
+	return head:find("^v%s+[%-%d%.]") ~= nil or head:find("\nv%s+[%-%d%.]") ~= nil
+end
+
+local function sniff(data, hint)
+	local h = data:sub(1, 16)
+	if h:sub(1, 8) == "version " then return "mesh", "mesh", data end
+	if h:sub(1, 4) == "\137PNG" then return "image", "png", data end
+	if h:sub(1, 3) == "\255\216\255" then return "image", "jpg", data end
+	if h:sub(1, 4) == "OggS" then return "audio", "ogg", data end
+	if h:sub(1, 4) == "RIFF" and h:sub(9, 12) == "WAVE" then return "audio", "wav", data end
+	if h:sub(1, 3) == "ID3" or (h:byte(1) == 255 and (h:byte(2) or 0) >= 224) then return "audio", "mp3", data end
+	if h:sub(1, 7) == "<roblox" then return "anim", "rbxm", data end
+	if hint == "obj" or looksLikeObj(data) then
+		local converted, tri = objToMesh(data)
+		if not converted then return nil, tostring(tri) end
+		return "mesh", "mesh", converted, tri
+	end
+	local info = EXT_KIND[hint]
+	if info and info[1] ~= "mesh" then return info[1], info[2], data end
+	return nil, "unrecognised file contents"
+end
+
+local EXTS = { "mesh", "png", "jpg", "ogg", "mp3", "wav", "rbxm" }
+local EXT_TO_KIND = { mesh = "mesh", png = "image", jpg = "image", ogg = "audio", mp3 = "audio", wav = "audio", rbxm = "anim" }
+
+local function hashStr(s)
+	local h1, h2 = 5381, 52711
+	for i = 1, #s do
+		local b = s:byte(i)
+		h1 = (h1 * 33 + b) % 4294967296
+		h2 = (h2 * 131 + b) % 4294967291
+	end
+	return string.format("%08x%08x", h1, h2)
+end
+
+local function readLocal(rule, label)
+
+	local base = rule.local_path:match("([^/\\]+)$")
+	local candidates = {
+		LAZY_DIR .. "/" .. NAME .. "/" .. base,
+		LAZY_DIR .. "/" .. base,
+		base,
+		LOCAL_DIR .. "/" .. base,
+	}
+	local function tryRead(p)
+		local okF, exists = pcall(isfile, p)
+		if okF and exists then
+			local okR, content = pcall(readfile, p)
+			if okR and content and #content > 0 then return content end
+		end
+	end
+	for _, p in ipairs(candidates) do
+		local d = tryRead(p)
+		if d then return d end
+	end
+	if listfiles then
+		local want = base:lower()
+		local function scan(dir, depth)
+			local okL, items = pcall(listfiles, dir)
+			if not okL or type(items) ~= "table" then return end
+			for _, p in ipairs(items) do
+				local name = p:match("([^/\\]+)$") or p
+				if name:lower() == want then
+					local c = tryRead(p)
+					if c then return c end
+				end
+				if depth < 3 and isfolder and isfolder(p) then
+					local c = scan(p, depth + 1)
+					if c then return c end
+				end
+			end
+		end
+		local d = scan(LAZY_DIR, 0)
+		if d then return d end
+	end
+	warnf("Local file not found for '" .. label .. "'. Put \"" .. base ..
+		"\" in your executor workspace at: " .. LAZY_DIR .. "/" .. NAME .. "/" .. base ..
+		"  (or directly in " .. LAZY_DIR .. "/)")
+end
+
+local function buildAsset(rule)
+	local key = (rule.mode == "cdn") and rule.cdn_url or rule.local_path
+	if sourceCache[key] ~= nil then return sourceCache[key] or nil end
+	local label = rule.name or key
+	if not FS_OK then sourceCache[key] = false return nil end
+
+	local hint = extOf(key)
+	local fileName, kind, data
+
+	if rule.mode == "cdn" then
+		local h = hashStr(key)
+		for _, e in ipairs(EXTS) do
+			local p = CACHE_DIR .. "/" .. h .. "." .. e
+			local okF, exists = pcall(isfile, p)
+			if okF and exists then fileName, kind = p, EXT_TO_KIND[e] break end
+		end
+		if not fileName then
+			data = httpGet(key)
+			if not data then
+				task.wait(0.4)
+				data = httpGet(key)
+			end
+			if not data then
+				warnf("Download failed: " .. key)
+				sourceCache[key] = false
+				return nil
+			end
+		end
+	else
+		data = readLocal(rule, label)
+		if not data then sourceCache[key] = false return nil end
+	end
+
+	if data then
+		local k, ext, out, tri = sniff(data, hint)
+		if not k then
+			unknownCount += 1
+			if unknownCount <= 3 then
+				warnf("Skipping '" .. label .. "' (" .. key .. "): " .. tostring(ext))
+			elseif unknownCount == 4 then
+				warnf("More unsupported files are being skipped quietly.")
+			end
+			sourceCache[key] = false
+			return nil
+		end
+		if tri then print(string.format("[%s] converted '%s' -> %d triangles", NAME, label, tri)) end
+		kind = k
+		fileName = CACHE_DIR .. "/" .. hashStr(key) .. "." .. ext
+		if not pcall(writefile, fileName, out) then
+			warnf("Couldn't write " .. fileName)
+			sourceCache[key] = false
+			return nil
+		end
+	end
+
+	local result = { kind = kind, label = label }
+	if kind == "anim" then
+		local okG, objs = pcall(function() return game:GetObjects(getcustomasset(fileName)) end)
+		local ks = okG and type(objs) == "table" and findKeyframeSequence(objs) or nil
+		if not ks then
+			warnf("Couldn't open animation '" .. label .. "' (" .. fileName ..
+				") - your executor's GetObjects/getcustomasset can't read .rbxm, or the file has no KeyframeSequence")
+			sourceCache[key] = false
+			return nil
+		end
+		local okD, poseData = pcall(buildPoseData, ks)
+		if okD and poseData and next(poseData.tracks) then result.data = poseData end
+		pcall(function() result.regId = KeyframeSequenceProvider:RegisterKeyframeSequence(ks) end)
+		if not result.regId and AnimationClipProvider then
+			pcall(function() result.regId = AnimationClipProvider:RegisterAnimationClip(ks) end)
+		end
+		if not result.regId and not result.data then
+			warnf("Animation '" .. label .. "' has no usable poses")
+			sourceCache[key] = false
+			return nil
+		end
+	else
+		local okC, asset = pcall(getcustomasset, fileName)
+		if not okC or not asset then
+			warnf("getcustomasset failed for " .. fileName)
+			sourceCache[key] = false
+			return nil
+		end
+		result.content = asset
+	end
+
+	builtCount += 1
+	if builtCount % 100 == 0 then print(string.format("[%s] %d assets ready", NAME, builtCount)) end
+	sourceCache[key] = result
+	return result
+end
+
+local actions = {}
+
+for _, rule in ipairs(RULES) do
+	if rule.enabled ~= false then
+		local act
+		local mode = rule.mode
+		if mode == "id" and rule.with_id then
+
+			act = { asset = { kind = "any", content = "rbxassetid://" .. tostring(rule.with_id) } }
+		elseif mode == "id" or mode == "remove" then
+			act = { remove = true }
+		elseif mode == "cdn" or mode == "local" then
+			act = { rule = rule }
+		end
+		if act then
+			for _, id in ipairs(rule.replace_ids) do actions[tostring(id)] = act end
+		end
+	end
+end
+
+local function idFrom(str)
+	if type(str) ~= "string" or str == "" then return nil end
+	return str:match("rbxassetid://(%d+)") or str:match("[?&]id=(%d+)") or str:match("^(%d+)$")
+end
+
+local MAX_ACTIVE = 8
+local queue, qHead, qTail, activeCount = {}, 1, 0, 0
+local processProp
+
+local function pump()
+	while activeCount < MAX_ACTIVE and qHead <= qTail do
+		local act = queue[qHead]
+		queue[qHead] = nil
+		qHead += 1
+		activeCount += 1
+		task.spawn(function()
+			local ok, asset = pcall(buildAsset, act.rule)
+			if not ok then warnf("Error while loading '" .. tostring(act.rule.name) .. "': " .. tostring(asset)) end
+			act.asset = (ok and asset) or false
+			activeCount -= 1
+			local waiting = act.waiting
+			act.waiting, act.waitSet = nil, nil
+			if waiting and act.asset then
+				for _, e in ipairs(waiting) do processProp(e[1], e[2], e[3], e[4]) end
+			end
+			pump()
+		end)
+	end
+end
+
+local function request(act)
+	if act.state then return end
+	act.state = "queued"
+	qTail += 1
+	queue[qTail] = act
+	pump()
+end
+
+local function ensure(act)
+	if act.rule then
+		if act.asset == nil then
+			request(act)
+			while act.asset == nil do task.wait(0.05) end
+		end
+		return act.asset or nil
+	end
+	return act.asset
+end
+
+local PROP_LIST = {
+	{ "MeshPart", "MeshId", "mesh" },
+	{ "MeshPart", "TextureID", "image" },
+	{ "SpecialMesh", "MeshId", "mesh" },
+	{ "SpecialMesh", "TextureId", "image" },
+	{ "Sound", "SoundId", "audio" },
+	{ "Animation", "AnimationId", "anim" },
+	{ "Decal", "Texture", "image" },
+	{ "Texture", "Texture", "image" },
+	{ "ImageLabel", "Image", "image" },
+	{ "ImageButton", "Image", "image" },
+	{ "ParticleEmitter", "Texture", "image" },
+	{ "Beam", "Texture", "image" },
+	{ "Trail", "Texture", "image" },
+	{ "Tool", "TextureId", "image" },
+	{ "SurfaceAppearance", "ColorMap", "image", 0 },
+	{ "SurfaceAppearance", "NormalMap", "image", 1 },
+	{ "SurfaceAppearance", "MetalnessMap", "image", 2 },
+	{ "SurfaceAppearance", "RoughnessMap", "image", 3 },
+	{ "MaterialVariant", "ColorMap", "image", 0 },
+	{ "MaterialVariant", "NormalMap", "image", 1 },
+	{ "MaterialVariant", "MetalnessMap", "image", 2 },
+	{ "MaterialVariant", "RoughnessMap", "image", 3 },
+	{ "Sky", "SkyboxBk", "image" },
+	{ "Sky", "SkyboxDn", "image" },
+	{ "Sky", "SkyboxFt", "image" },
+	{ "Sky", "SkyboxLf", "image" },
+	{ "Sky", "SkyboxRt", "image" },
+	{ "Sky", "SkyboxUp", "image" },
+	{ "Sky", "SunTextureId", "image" },
+	{ "Sky", "MoonTextureId", "image" },
+}
+local PROPS_BY_CLASS = {}
+genv.UMM_PROPS = PROPS_BY_CLASS
+if type(genv[MAP_KEY]) ~= "table" then genv[MAP_KEY] = {} end
+for _, p in ipairs(PROP_LIST) do
+	local list = PROPS_BY_CLASS[p[1]]
+	if not list then list = {} PROPS_BY_CLASS[p[1]] = list end
+	list[#list + 1] = p
+end
+
+local origs = setmetatable({}, { __mode = "k" })
+local stopped = false
+local function save(inst, prop)
+	local t = origs[inst]
+	if not t then t = {} origs[inst] = t end
+	if not t[prop] then
+		local ok, v = pcall(function() return inst[prop] end)
+		if ok then
+			t[prop] = { v }
+			local L = genv[LOG_KEY]
+			if L then L[#L + 1] = { inst, prop, v } end
+		end
+	end
+end
+local function restoreAll()
+	for inst, t in pairs(origs) do
+		for prop, box in pairs(t) do
+			pcall(function() inst[prop] = box[1] end)
+		end
+	end
+	origs = setmetatable({}, { __mode = "k" })
+	-- second pass: anything still showing a custom asset gets its replaced id written back
+	local rev = {}
+	for key, act in pairs(actions) do
+		local c = act.asset and act.asset.content
+		local oid = tostring(key):match("^(%d+)")
+		if c and oid and not rev[c] then rev[c] = oid end
+	end
+	if next(rev) then
+		for _, inst in ipairs(game:GetDescendants()) do
+			local list = PROPS_BY_CLASS[inst.ClassName]
+			if list then
+				for _, p in ipairs(list) do
+					local ok, v = pcall(function() return inst[p[2]] end)
+					local oid = ok and rev[v]
+					if oid then pcall(function() inst[p[2]] = "rbxassetid://" .. oid end) end
+				end
+			end
+		end
+	end
+end
+
+local function hide(inst, prop)
+	for _, hp in ipairs({ "Transparency", "Scale", "Volume", "Enabled", "ImageTransparency" }) do
+		if pcall(function() return inst[hp] end) then save(inst, hp) end
+	end
+	if inst:IsA("MeshPart") and prop == "MeshId" then
+		inst.Transparency = 1
+	elseif inst:IsA("SpecialMesh") and prop == "MeshId" then
+		inst.Scale = Vector3.new(0, 0, 0)
+	elseif inst:IsA("Sound") then
+		inst.Volume = 0
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		inst.Transparency = 1
+	elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+		inst.ImageTransparency = 1
+	elseif inst:IsA("ParticleEmitter") then
+		inst.Enabled = false
+	end
+end
+
+processProp = function(inst, prop, kind, slot)
+	if stopped or genv[GEN_KEY] ~= MYGEN then stopped = true return end
+	local ok, value = pcall(function() return inst[prop] end)
+	if not ok then return end
+	local id = idFrom(value)
+	if not id then return end
+	local act = (slot and actions[id .. ":" .. slot]) or actions[id]
+	if not act then return end
+	if act.remove then
+		pcall(hide, inst, prop)
+	elseif act.rule and act.asset == nil then
+
+		local set = act.waitSet
+		if not set then set = setmetatable({}, { __mode = "k" }) act.waitSet = set act.waiting = {} end
+		local mine = set[inst]
+		if not mine then mine = {} set[inst] = mine end
+		if not mine[prop] and #act.waiting < 3000 then
+			mine[prop] = true
+			act.waiting[#act.waiting + 1] = { inst, prop, kind, slot }
+		end
+		request(act)
+	else
+		local a = act.asset
+		if a and a.content and (a.kind == kind or a.kind == "any") then
+			save(inst, prop)
+			genv[MAP_KEY][a.content] = id
+			pcall(function() inst[prop] = a.content end)
+		end
+	end
+end
+
+local function process(inst)
+	local list = PROPS_BY_CLASS[inst.ClassName]
+	if list then
+		for _, p in ipairs(list) do processProp(inst, p[2], p[3], p[4]) end
+	end
+end
+
+local hooked = setmetatable({}, { __mode = "k" })
+local function hookAnimator(animator)
+	if hooked[animator] then return end
+	hooked[animator] = true
+	animator.AnimationPlayed:Connect(function(track)
+		if stopped or genv[GEN_KEY] ~= MYGEN or ourTracks[track] then return end
+		local id = idFrom(track.Animation and track.Animation.AnimationId)
+		local act = id and actions[id]
+		if not act or act.remove then return end
+
+		task.spawn(function()
+			local asset = ensure(act)
+			if not asset then return end
+
+			if asset.kind == "any" then
+
+				local a = Instance.new("Animation")
+				a.AnimationId = asset.content
+				local ok, newTrack = pcall(function() return animator:LoadAnimation(a) end)
+				if ok and newTrack then
+					ourTracks[newTrack] = true
+					track:Stop(0)
+					newTrack.Priority = track.Priority
+					newTrack.Looped = track.Looped
+					newTrack:Play(0)
+				end
+			elseif asset.kind == "anim" then
+
+				pcall(function() track:AdjustWeight(0, 0) end)
+				local stopOurs
+				local tr = tryRegistered(animator, asset)
+				if tr then
+					tr.Priority = track.Priority
+					if asset.data then tr.Looped = asset.data.loop end
+					tr:Play(0)
+					stopOurs = function() pcall(function() tr:Stop(0) end) end
+				elseif asset.data then
+					stopOurs = playManual(animator, asset.data)
+				end
+				if stopOurs then track.Stopped:Connect(stopOurs) end
+			end
+		end)
+	end)
+end
+
+local function handle(inst)
+	process(inst)
+	if inst.ClassName == "Animator" then hookAnimator(inst) end
+end
+
+local conns = {}
+genv[STOP_KEY] = function()
+	stopped = true
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(function()
+		local list = {}
+		for animator in pairs(activeManual) do list[#list + 1] = animator end
+		for _, animator in ipairs(list) do pcall(stopManual, animator) end
+	end)
+	pcall(function()
+		local list = {}
+		for tr in pairs(ourTracks) do list[#list + 1] = tr end
+		for _, tr in ipairs(list) do pcall(function() tr:Stop(0) end) end
+	end)
+	pcall(restoreAll)
+end
+for _, inst in ipairs(game:GetDescendants()) do pcall(handle, inst) end
+table.insert(conns, game.DescendantAdded:Connect(function(inst)
+	task.defer(handle, inst)
+end))
+
+local acc = 0
+table.insert(conns, RunService.Heartbeat:Connect(function(dt)
+	if stopped or genv[GEN_KEY] ~= MYGEN then stopped = true return end
+	acc += dt
+	if acc < 1 then return end
+	acc = 0
+	local cam = workspace.CurrentCamera
+	if cam then for _, i in ipairs(cam:GetDescendants()) do process(i) end end
+	local char = Players.LocalPlayer and Players.LocalPlayer.Character
+	if char then for _, i in ipairs(char:GetDescendants()) do process(i) end end
+end))
+
+local ruleCount, idCount = 0, 0
+for _, rule in ipairs(RULES) do ruleCount += 1 end
+for _ in pairs(actions) do idCount += 1 end
+if ruleCount <= PREFETCH_MAX then
+	local seen = {}
+	for _, act in pairs(actions) do
+		if act.rule and not seen[act] then seen[act] = true request(act) end
+	end
+end
+print(string.format("[%s] ready - %d rules, %d asset ids mapped%s", NAME, ruleCount, idCount,
+	ruleCount > PREFETCH_MAX and " (loading on demand)" or ""))
